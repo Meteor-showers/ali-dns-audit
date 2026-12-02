@@ -4,6 +4,8 @@ import base64
 import hashlib
 import hmac
 import json
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -13,6 +15,20 @@ from app.dns.http import request
 
 ENDPOINT = "https://alidns.aliyuncs.com/"
 API_VERSION = "2015-01-09"
+# 云解析按突发动态限流，CDN 查询类大多是每秒几十到上百次。按账号把间隔压到 0.2 秒，避免并行查询打成脉冲。
+PACE_GAP = 0.2
+_pace_lock = threading.Lock()
+_pace_next: dict[str, float] = {}
+
+
+def pace(access_key: str) -> None:
+    with _pace_lock:
+        now = time.monotonic()
+        slot = max(now, _pace_next.get(access_key, now))
+        _pace_next[access_key] = slot + PACE_GAP
+        delay = slot - now
+    if delay > 0:
+        time.sleep(delay)
 
 
 def percent_encode(value) -> str:
@@ -42,38 +58,46 @@ def rpc(
     proxy: str | None,
     timeout: float = 30.0,
 ) -> dict:
-    params = {
-        "Action": action,
-        "Format": "JSON",
-        "Version": version,
-        "AccessKeyId": access_key,
-        "SignatureMethod": "HMAC-SHA1",
-        "SignatureVersion": "1.0",
-        "SignatureNonce": str(uuid.uuid4()),
-        # 签名协议要求 UTC，改成上海时间会导致请求被拒绝。
-        "Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    params.update({key: str(value) for key, value in extra.items() if value is not None})
-    params["Signature"] = sign(params, secret)
-    query = "&".join(
-        f"{percent_encode(key)}={percent_encode(params[key])}" for key in sorted(params)
-    )
-    response = request(
-        "GET",
-        endpoint.rstrip("/") + "/?" + query,
-        proxy=proxy,
-        timeout=timeout,
-        headers={"Accept": "application/json"},
-    )
-    try:
-        payload = response.json()
-    except json.JSONDecodeError as exc:
-        raise DnsError("阿里云返回了无法解析的内容。", response.text[:300]) from exc
-    code = str(payload.get("Code") or "")
-    if code and code.lower() not in {"ok", "200", "success"}:
-        detail = f"{code}: {payload.get('Message', '')}"
-        raise DnsError(detail, detail)
-    return payload
+    last_error = None
+    for attempt in range(3):
+        pace(access_key)
+        params = {
+            "Action": action,
+            "Format": "JSON",
+            "Version": version,
+            "AccessKeyId": access_key,
+            "SignatureMethod": "HMAC-SHA1",
+            "SignatureVersion": "1.0",
+            "SignatureNonce": str(uuid.uuid4()),
+            # 签名协议要求 UTC，改成上海时间会导致请求被拒绝。
+            "Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        params.update({key: str(value) for key, value in extra.items() if value is not None})
+        params["Signature"] = sign(params, secret)
+        query = "&".join(
+            f"{percent_encode(key)}={percent_encode(params[key])}" for key in sorted(params)
+        )
+        response = request(
+            "GET",
+            endpoint.rstrip("/") + "/?" + query,
+            proxy=proxy,
+            timeout=timeout,
+            headers={"Accept": "application/json"},
+        )
+        try:
+            payload = response.json()
+        except json.JSONDecodeError as exc:
+            raise DnsError("阿里云返回了无法解析的内容。", response.text[:300]) from exc
+        code = str(payload.get("Code") or "")
+        if code.lower().startswith("throttling") and attempt < 2:
+            time.sleep(0.5 * (attempt + 1))
+            continue
+        if code and code.lower() not in {"ok", "200", "success"}:
+            detail = f"{code}: {payload.get('Message', '')}"
+            last_error = DnsError(detail, detail)
+            break
+        return payload
+    raise last_error or DnsError("阿里云没有返回结果。", "")
 
 
 def call(access_key: str, secret: str, action: str, extra: dict, proxy: str | None) -> dict:

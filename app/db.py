@@ -592,7 +592,7 @@ def query_zones(
         args.append(_like(keyword))
     if location == "live":
         own = own_ns_location(provider)
-        where.append("(zones.ns_location = ? OR zones.ns_location = '')")
+        where.append("(zones.ns_location = ? OR zones.ns_location = '' OR zones.ns_location = 'NS查询失败')")
         args.append(own)
     elif location == "未检查":
         where.append("zones.ns_location = ''")

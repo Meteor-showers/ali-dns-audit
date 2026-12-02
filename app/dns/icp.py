@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 
@@ -150,35 +151,84 @@ def query_icp(domain: str, accounts: list[tuple[dict, str | None]] | None = None
     return _cdn_check(name, accounts)
 
 
+_mu = threading.Lock()
+_inflight: set[str] = set()
+_errors: dict[str, dict] = {}
+
+
 def peek_icp(names: list[str]) -> dict[str, dict | None]:
     return {name: db.read_icp(name) for name in names if name}
 
 
-def load_icp(names: list[str], site_id: int | None = None) -> dict[str, dict]:
-    found: dict[str, dict] = {}
-    pending = []
-    for name in names:
-        known = db.read_icp(name)
-        if known:
-            found[name] = known
-        else:
-            pending.append(name)
-    if not pending:
-        return found
-    accounts = cdn_accounts(site_id)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = {pool.submit(query_icp, name, accounts): name for name in pending[:50]}
-        for future in as_completed(futures):
-            name = futures[future]
-            try:
-                item = future.result()
-            except Exception:
-                item = None
-            if not item:
-                found[name] = {"state": "error", "licence": "", "unit": ""}
+def _stored(name: str) -> dict | None:
+    known = db.read_icp(name)
+    if known:
+        return known
+    with _mu:
+        return _errors.get(name)
+
+
+def _finish(name: str, item: dict | None) -> None:
+    if item:
+        db.write_icp(name, item["state"] == "filed", item["licence"], item["unit"])
+        with _mu:
+            _errors.pop(name, None)
+            _inflight.discard(name)
+        return
+    with _mu:
+        _errors[name] = {"state": "error", "licence": "", "unit": ""}
+        _inflight.discard(name)
+
+
+def _query_one(name: str, accounts: list[tuple[dict, str | None]]) -> None:
+    item = None
+    try:
+        item = query_icp(name, accounts)
+    except Exception:
+        item = None
+    try:
+        _finish(name, item)
+    except Exception:
+        with _mu:
+            _errors[name] = {"state": "error", "licence": "", "unit": ""}
+            _inflight.discard(name)
+
+
+def _schedule(names: list[str], site_id: int | None) -> None:
+    start = []
+    with _mu:
+        for name in names:
+            if name in _inflight or name in _errors:
                 continue
-            db.write_icp(name, item["state"] == "filed", item["licence"], item["unit"])
-            found[name] = item
-    for name in pending[50:]:
-        found[name] = {"state": "error", "licence": "", "unit": ""}
-    return found
+            _inflight.add(name)
+            start.append(name)
+    if not start:
+        return
+    try:
+        accounts = cdn_accounts(site_id)
+    except Exception:
+        for name in start:
+            _finish(name, None)
+        return
+
+    def run() -> None:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(_query_one, name, accounts) for name in start]
+            for future in as_completed(futures):
+                future.result()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def load_icp(names: list[str], site_id: int | None = None) -> dict:
+    missing = [name for name in names if not _stored(name)]
+    _schedule(missing, site_id)
+    items = {}
+    pending = False
+    for name in names:
+        known = _stored(name)
+        if known:
+            items[name] = known
+            continue
+        pending = True
+    return {"items": items, "pending": pending}

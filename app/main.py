@@ -807,7 +807,7 @@ def site_domains(request: Request, site_id: int, q: str = "", loc: str = "", pag
         keyword=q,
         location=chosen,
         counts=counts,
-        live_count=counts.get(own, 0) + counts.get("未检查", 0),
+        live_count=counts.get(own, 0) + counts.get("未检查", 0) + counts.get("NS查询失败", 0),
         offsite_count=counts.get("解析在外站", 0),
         all_count=sum(counts.values()),
         jumps=jumps,
@@ -859,7 +859,7 @@ def icp_lookup(names: str = "", site_id: int = 0):
         wanted.append(name)
         if len(wanted) >= 50:
             break
-    return JSONResponse({"items": load_icp(wanted, site_id or None)})
+    return JSONResponse(load_icp(wanted, site_id or None))
 
 
 @app.get("/zone/usage")

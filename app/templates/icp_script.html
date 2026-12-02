@@ -1,12 +1,6 @@
 <script>
 (function () {
-  var cells = document.querySelectorAll(".icp-cell[data-pending]");
-  if (!cells.length) return;
-  var names = [];
-  cells.forEach(function (cell) {
-    var name = cell.getAttribute("data-domain") || "";
-    if (name && names.indexOf(name) < 0) names.push(name);
-  });
+  var siteId = "{{ site.id }}";
   function paint(cell, item) {
     cell.removeAttribute("data-pending");
     cell.classList.remove("muted");
@@ -30,17 +24,48 @@
     if (item.licence) cell.appendChild(document.createTextNode(" " + item.licence));
     if (item.unit) cell.title = item.unit;
   }
-  fetch("/icp?names=" + encodeURIComponent(names.join(",")) + "&site_id={{ site.id }}")
-    .then(function (res) {
-      if (!res.ok) throw new Error("bad");
-      return res.json();
-    })
-    .then(function (data) {
-      var items = (data && data.items) || {};
-      cells.forEach(function (cell) { paint(cell, items[cell.getAttribute("data-domain")]); });
-    })
-    .catch(function () {
-      cells.forEach(function (cell) { paint(cell, null); });
+  function pendingNames() {
+    var names = [];
+    document.querySelectorAll(".icp-cell[data-pending]").forEach(function (cell) {
+      var name = cell.getAttribute("data-domain") || "";
+      if (name && names.indexOf(name) < 0) names.push(name);
     });
+    return names;
+  }
+  var tries = 0;
+  function round() {
+    var names = pendingNames();
+    if (!names.length) return;
+    fetch("/icp?names=" + encodeURIComponent(names.join(",")) + "&site_id=" + siteId)
+      .then(function (res) {
+        if (!res.ok) throw new Error("bad");
+        return res.json();
+      })
+      .then(function (data) {
+        var items = (data && data.items) || {};
+        document.querySelectorAll(".icp-cell[data-pending]").forEach(function (cell) {
+          var item = items[cell.getAttribute("data-domain")];
+          if (item) paint(cell, item);
+        });
+        if (data && data.pending && pendingNames().length) {
+          setTimeout(round, 800);
+          return;
+        }
+        document.querySelectorAll(".icp-cell[data-pending]").forEach(function (cell) {
+          paint(cell, null);
+        });
+      })
+      .catch(function () {
+        tries += 1;
+        if (tries < 4) {
+          setTimeout(round, 1500);
+          return;
+        }
+        document.querySelectorAll(".icp-cell[data-pending]").forEach(function (cell) {
+          paint(cell, null);
+        });
+      });
+  }
+  round();
 })();
 </script>

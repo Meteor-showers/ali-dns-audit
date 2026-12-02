@@ -12,6 +12,21 @@ from app.dns.service import live_zone, match_zones, normalize_query, record_enab
 from app.main import app
 
 
+def wait_icp(client, names: str, site_id: int = 0) -> dict:
+    import time
+
+    params = {"names": names}
+    if site_id:
+        params["site_id"] = str(site_id)
+    last = {}
+    for _ in range(40):
+        last = client.get("/icp", params=params).json()
+        if not last.get("pending"):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(last)
+
+
 def csrf_from(response) -> str:
     match = re.search(r'name="csrf" value="([^"]+)"', response.text)
     assert match, response.text
@@ -1371,7 +1386,7 @@ def test_icp_lookup_stores_a_result_and_pages_show_it(monkeypatch):
     client = TestClient(app)
     found = client.get("/icp", params={"names": "filed.test,open.test,bad.test,filed.test"})
     assert found.status_code == 200
-    items = found.json()["items"]
+    items = wait_icp(client, "filed.test,open.test,bad.test")["items"]
     assert items["filed.test"]["licence"] == "京ICP备16020626号-8"
     assert items["open.test"]["state"] == "miss"
     assert items["bad.test"]["state"] == "error"
@@ -1423,7 +1438,7 @@ def test_icp_lookup_stores_a_result_and_pages_show_it(monkeypatch):
     assert "备案" in domains.text
     assert "已备案" in domains.text
     assert "京ICP备16020626号-8" in domains.text
-    assert f"&site_id={site['site_id']}" in pending.text
+    assert f'var siteId = "{site["site_id"]}"' in pending.text
 
 
 def test_icp_uses_the_site_aliyun_key_after_free_lookups_fail(monkeypatch):
@@ -1490,7 +1505,7 @@ def test_icp_uses_the_site_aliyun_key_after_free_lookups_fail(monkeypatch):
     monkeypatch.setattr(icp, "_fetch", fail)
     monkeypatch.setattr(icp, "rpc", lambda *args, **kwargs: {"Status": "DomainIsRegistration"})
     client = TestClient(app)
-    body = client.get("/icp", params={"names": "page-cdn.test", "site_id": 7}).json()
+    body = wait_icp(client, "page-cdn.test", 7)
     assert seen["site_id"] == 7
     assert body["items"]["page-cdn.test"]["state"] == "filed"
     assert db.read_icp("page-cdn.test")["licence"] == ""
@@ -1509,6 +1524,32 @@ def test_icp_uses_the_site_aliyun_key_after_free_lookups_fail(monkeypatch):
     assert own[0][1] == "socks5://a"
     assert icp.cdn_accounts(2) == []
     assert [item[0]["access_key"] for item in icp.cdn_accounts()] == ["ak-1", "ak-3"]
+
+
+def test_icp_shows_each_domain_as_soon_as_it_is_ready(monkeypatch):
+    import threading
+
+    from app.dns import icp
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(domain, accounts=None):
+        started.set()
+        assert release.wait(2)
+        return {"state": "miss", "licence": "", "unit": ""}
+
+    monkeypatch.setattr(icp, "query_icp", slow)
+    client = TestClient(app)
+    try:
+        first = client.get("/icp", params={"names": "slow-icp.test"}).json()
+        assert first["pending"] is True
+        assert "slow-icp.test" not in first["items"]
+        assert started.wait(1)
+    finally:
+        release.set()
+    done = wait_icp(client, "slow-icp.test")
+    assert done["items"]["slow-icp.test"]["state"] == "miss"
 
 
 def test_recheck_returns_before_the_cloud_call_finishes(monkeypatch):
@@ -1549,4 +1590,94 @@ def test_recheck_returns_before_the_cloud_call_finishes(monkeypatch):
     finally:
         release.set()
         db.mark_site_sync(site["id"], "")
+
+
+def test_live_list_keeps_domains_whose_ns_check_failed():
+    from app import db
+
+    site_id = db.create_site(
+        {
+            "name": "godaddy-live",
+            "provider": "godaddy",
+            "access_key": "key",
+            "secret_key": "secret",
+        }
+    )
+    try:
+        db.replace_zones(
+            site_id,
+            [
+                {"domain": "owned.example"},
+                {"domain": "unknown.example"},
+                {"domain": "away.example"},
+            ],
+        )
+        db.update_zone_ns(site_id, "owned.example", "ns1.domaincontrol.com", "GoDaddy", "GoDaddy")
+        db.update_zone_ns(site_id, "unknown.example", "", "NS查询失败", "")
+        db.update_zone_ns(site_id, "away.example", "ns.other.net", "解析在外站", "其他")
+        rows, total, _page, _pages = db.query_zones(site_id, "", "live", 1, 20, "godaddy")
+        assert {row["domain"] for row in rows} == {"owned.example", "unknown.example"}
+        assert total == 2
+    finally:
+        db.delete_site(site_id)
+
+
+def test_aliyun_calls_for_one_account_are_spaced(monkeypatch):
+    from app.dns import aliyun
+
+    now = {"t": 0.0}
+    slept = []
+    aliyun._pace_next.clear()
+    monkeypatch.setattr(aliyun.time, "monotonic", lambda: now["t"])
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now["t"] += seconds
+
+    monkeypatch.setattr(aliyun.time, "sleep", sleep)
+    aliyun.pace("same-account")
+    aliyun.pace("same-account")
+    aliyun.pace("same-account")
+    assert slept == [aliyun.PACE_GAP, aliyun.PACE_GAP]
+
+
+def test_aliyun_retries_when_the_account_is_throttled(monkeypatch):
+    from app.dns import aliyun
+    from app.dns.errors import DnsError
+
+    calls = {"n": 0}
+
+    class Response:
+        text = "{}"
+
+        def json(self):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return {"Code": "Throttling.User", "Message": "flow control"}
+            return {"RequestId": "ok"}
+
+    monkeypatch.setattr(aliyun, "request", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(aliyun, "pace", lambda key: None)
+    monkeypatch.setattr(aliyun.time, "sleep", lambda seconds: None)
+    payload = aliyun.rpc("ak", "sk", "https://alidns.aliyuncs.com/", "2015-01-09", "DescribeDomains", {}, None)
+    assert payload["RequestId"] == "ok"
+    assert calls["n"] == 3
+    calls["n"] = 0
+
+    def always():
+        calls["n"] += 1
+        return {"Code": "Throttling.User", "Message": "flow control"}
+
+    class Limited:
+        text = "{}"
+        json = staticmethod(always)
+
+    monkeypatch.setattr(aliyun, "request", lambda *args, **kwargs: Limited())
+    try:
+        aliyun.rpc("ak", "sk", "https://alidns.aliyuncs.com/", "2015-01-09", "DescribeDomains", {}, None)
+    except DnsError as exc:
+        assert "Throttling.User" in str(exc)
+    else:
+        raise AssertionError("expected throttling to surface")
+    assert calls["n"] == 3
 
