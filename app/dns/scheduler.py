@@ -168,6 +168,27 @@ class Scheduler:
         threading.Thread(target=run, daemon=True).start()
         return True
 
+    def recheck_site(self, site_id: int) -> None:
+        with self._mu:
+            if site_id in self._sites:
+                return
+            self._sites.add(site_id)
+
+        def run() -> None:
+            try:
+                site = db.get_site(site_id)
+                if site:
+                    sync_site_catalog(site)
+            except DnsError:
+                pass
+            except Exception:
+                log.exception("site recheck failed")
+            finally:
+                with self._mu:
+                    self._sites.discard(site_id)
+
+        threading.Thread(target=run, daemon=True).start()
+
     def _enqueue_zone(self, site_id: int, domain: str, records: bool, ns: bool) -> bool:
         key = (site_id, domain.lower())
         with self._mu:

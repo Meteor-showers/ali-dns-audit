@@ -123,7 +123,7 @@ def test_socks_handshake_failure_stays_on_the_page(monkeypatch):
 
     class BrokenProxy:
         def __init__(self, *args, **kwargs):
-            pass
+            self.proxy = kwargs.get("proxy")
 
         def __enter__(self):
             return self
@@ -132,6 +132,8 @@ def test_socks_handshake_failure_stays_on_the_page(monkeypatch):
             return False
 
         def request(self, *args, **kwargs):
+            if self.proxy:
+                raise socksio.exceptions.ProtocolError("Malformed reply")
             raise socksio.exceptions.ProtocolError("Malformed reply")
 
     monkeypatch.setattr("app.dns.http.httpx.Client", BrokenProxy)
@@ -141,6 +143,58 @@ def test_socks_handshake_failure_stays_on_the_page(monkeypatch):
         assert exc.message == "代理连接失败，请检查代理地址。"
     else:
         raise AssertionError("代理握手失败应该返回页面错误")
+
+
+def test_proxy_failure_retries_without_the_proxy(monkeypatch):
+    import socksio.exceptions
+
+    import httpx
+
+    from app.dns.errors import DnsError
+    from app.dns.http import request
+
+    calls = []
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            self.proxy = kwargs.get("proxy")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, *args, **kwargs):
+            calls.append(self.proxy)
+            if self.proxy:
+                raise socksio.exceptions.ProtocolError("Malformed reply")
+
+            class Response:
+                status_code = 200
+
+            return Response()
+
+    monkeypatch.setattr("app.dns.http.httpx.Client", Client)
+    response = request("GET", "https://alidns.aliyuncs.com/", proxy="socks5://192.0.2.1:7890")
+    assert response.status_code == 200
+    assert calls == ["socks5://192.0.2.1:7890", None]
+
+    def direct_fails(self, *args, **kwargs):
+        calls.append(self.proxy)
+        if self.proxy:
+            raise socksio.exceptions.ProtocolError("Malformed reply")
+        raise httpx.ConnectError("refused")
+
+    calls.clear()
+    monkeypatch.setattr(Client, "request", direct_fails)
+    try:
+        request("GET", "https://alidns.aliyuncs.com/", proxy="socks5://192.0.2.1:7890")
+    except DnsError as exc:
+        assert exc.message.startswith("连接失败")
+    else:
+        raise AssertionError("直连失败应该返回页面错误")
+    assert calls == ["socks5://192.0.2.1:7890", None]
 
 
 def test_record_status_words():
@@ -1455,4 +1509,44 @@ def test_icp_uses_the_site_aliyun_key_after_free_lookups_fail(monkeypatch):
     assert own[0][1] == "socks5://a"
     assert icp.cdn_accounts(2) == []
     assert [item[0]["access_key"] for item in icp.cdn_accounts()] == ["ak-1", "ak-3"]
+
+
+def test_recheck_returns_before_the_cloud_call_finishes(monkeypatch):
+    import threading
+
+    from app import db
+    from app.dns import scheduler as scheduler_mod
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow(site):
+        started.set()
+        assert release.wait(3)
+        return 0
+
+    monkeypatch.setattr(scheduler_mod, "sync_site_catalog", slow)
+    client = TestClient(app)
+    client.post(
+        "/login",
+        data={"csrf": csrf_from(client.get("/login")), "username": "ops", "password": "secret1"},
+        follow_redirects=False,
+    )
+    site = db.list_sites()[0]
+    db.mark_site_sync(site["id"], "代理连接失败，请检查代理地址。")
+    try:
+        response = client.post(
+            f"/sites/{site['id']}/sync",
+            data={"csrf": csrf_from(client.get("/sites"))},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        assert response.headers["location"] == "/sites"
+        assert started.wait(1)
+        page = client.get("/sites")
+        assert "正在检查" in page.text
+        assert "正在重新检查" in page.text
+    finally:
+        release.set()
+        db.mark_site_sync(site["id"], "")
 

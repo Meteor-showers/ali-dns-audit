@@ -35,11 +35,15 @@
         {% if site.last_error %}
         <tr class="note">
           <td colspan="6">
+            {% if site.id in checking %}
+            <span class="muted">正在检查</span>
+            {% else %}
             <span>{{ site.last_error }}</span>
             <form method="post" action="/sites/{{ site.id }}/sync">
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <button class="btn btn-sm" type="submit">重新检查</button>
             </form>
+            {% endif %}
           </td>
         </tr>
         {% endif %}

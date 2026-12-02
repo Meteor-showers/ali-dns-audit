@@ -42,7 +42,6 @@ from app.dns.service import (
     relative_host,
     sync_all,
     set_record_status,
-    sync_site,
     update_record,
     validate_proxy,
 )
@@ -614,6 +613,7 @@ def sites_page(request: Request):
         active="sites",
         sites=db.list_sites(),
         counts=db.zone_counts(),
+        checking=[item["id"] for item in db.list_sites() if scheduler.busy_site(item["id"])],
         updating=scheduler.busy(),
         live_url="/sites/live",
     )
@@ -764,14 +764,12 @@ async def sync_one(request: Request, site_id: int):
     if not site:
         flash(request, "平台不存在。", "err")
         return redirect("/sites")
-    try:
-        domains, records = sync_site(site)
-    except DnsError as exc:
-        flash(request, exc.message, "err")
-        return redirect("/sites")
-    write_audit(request, "同步平台", f"{site['name']}，{domains} 个域名，{records} 条解析", link=f"/sites/{site_id}/domains")
-    flash(request, f"{site['name']} 已更新：{domains} 个域名，{records} 条解析。")
-    return redirect(f"/sites/{site_id}/domains")
+    scheduler.recheck_site(site_id)
+    write_audit(request, "重新检查", site["name"], link=f"/sites/{site_id}/domains")
+    flash(request, f"正在重新检查「{site['name']}」。")
+    if str(form.get("back") or "") == "domains":
+        return redirect(f"/sites/{site_id}/domains")
+    return redirect("/sites")
 
 
 @app.get("/sites/{site_id}/domains")
@@ -782,7 +780,8 @@ def site_domains(request: Request, site_id: int, q: str = "", loc: str = "", pag
         return redirect("/sites")
     chosen = loc or "live"
     page_size = choose_page_size(request, size)
-    updating = scheduler.watch_site(site_id)
+    checking = scheduler.busy_site(site_id)
+    updating = scheduler.watch_site(site_id) or checking
     zones, total, page, pages = db.query_zones(
         site_id,
         q,
@@ -813,6 +812,7 @@ def site_domains(request: Request, site_id: int, q: str = "", loc: str = "", pag
         all_count=sum(counts.values()),
         jumps=jumps,
         icp=peek_icp([zone["domain"] for zone in zones]),
+        checking=checking,
         updating=updating,
         page_size=page_size,
         live_url=f"/sites/{site_id}/live",
