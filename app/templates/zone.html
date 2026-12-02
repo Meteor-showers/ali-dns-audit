@@ -8,6 +8,9 @@
     <div class="meta">
       <span class="badge {{ badge_class(ns.location) }}">{{ ns.location }}</span>
       <span class="muted">{{ site.name }} · {{ provider_label(site.provider) }}{% if ns.provider %} · 公网 {{ ns.provider }}{% endif %}</span>
+      {% set icp_domain = domain %}
+      {% set icp_item = icp.get(domain) %}
+      {% include "icp_cell.html" %}
     </div>
     {% if ns.servers %}
     <p class="ns-line" title="{{ ns.servers|join(' ') }}">{{ ns.servers[:2]|join("  ") }}{% if ns.servers|length > 2 %} +{{ ns.servers|length - 2 }}{% endif %}</p>
@@ -243,4 +246,5 @@ fetch({{ usage_url|tojson }}, {headers: {Accept: "application/json"}})
   });
 {% endif %}
 </script>
+{% include "icp_script.html" %}
 {% endblock %}

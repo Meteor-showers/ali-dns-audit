@@ -115,6 +115,34 @@ def test_record_stamp_accepts_milliseconds_and_text():
     assert record_stamp("") == ""
 
 
+def test_socks_handshake_failure_stays_on_the_page(monkeypatch):
+    import socksio.exceptions
+
+    from app.dns.errors import DnsError
+    from app.dns.http import request
+
+    class BrokenProxy:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def request(self, *args, **kwargs):
+            raise socksio.exceptions.ProtocolError("Malformed reply")
+
+    monkeypatch.setattr("app.dns.http.httpx.Client", BrokenProxy)
+    try:
+        request("GET", "https://alidns.aliyuncs.com/", proxy="socks5h://127.0.0.1:1")
+    except DnsError as exc:
+        assert exc.message == "代理连接失败，请检查代理地址。"
+    else:
+        raise AssertionError("代理握手失败应该返回页面错误")
+
+
 def test_record_status_words():
     assert record_enabled("ENABLE")
     assert record_enabled("enable")
@@ -218,6 +246,13 @@ def test_setup_login_and_site_flow():
     assert "testclient" in audit.text
 
     from app import db
+
+    failed = db.list_sites()[0]
+    db.mark_site_sync(failed["id"], "访问被密钥策略拒绝，通常是 IP 白名单。")
+    denied = client.get("/sites")
+    assert "重新检查" in denied.text
+    assert f'action="/sites/{failed["id"]}/sync"' in denied.text
+    db.mark_site_sync(failed["id"], "")
 
     site = db.list_sites()[0]
     edited = client.post(
@@ -1220,4 +1255,204 @@ def test_ldap_keeps_admin_password_and_accepts_directory_users(monkeypatch):
             assert local_again.status_code == 303
     finally:
         os.environ["DNS_DATA_DIR"] = previous
+
+
+def test_icp_accepts_a_real_licence_and_ignores_a_dirty_page(monkeypatch):
+    from app.dns import icp
+
+    assert icp.licence_text("京ICP证030173号-1") == "京ICP证030173号-1"
+    assert icp.licence_text("粤B2-20090059") == "粤B2-20090059"
+    assert icp.licence_text("<html>备案</html>") == ""
+    filed = icp._from_tcp(
+        {
+            "code": 200,
+            "data": {
+                "filed": True,
+                "records": [{"serviceLicence": "京ICP证030173号-1", "unitName": "北京百度网讯科技有限公司"}],
+            },
+        }
+    )
+    assert filed["state"] == "filed"
+    assert filed["licence"] == "京ICP证030173号-1"
+    assert icp._from_tcp({"code": 200, "data": {"filed": False, "records": []}})["state"] == "miss"
+    assert icp._from_uapi(404, {})["state"] == "miss"
+    assert icp._from_uapi(200, {"serviceLicence": "<div>aizhan</div>"}) is None
+
+    calls = []
+
+    def fake(url):
+        calls.append(url)
+        if "baidu.com" in url and "uapis" in url:
+            return 200, {"serviceLicence": "京ICP证030173号-1", "unitName": "北京百度网讯科技有限公司"}
+        if "uapis" in url:
+            return 200, {"serviceLicence": "<html>no</html>"}
+        return 200, {"code": 200, "data": {"filed": False, "records": []}}
+
+    monkeypatch.setattr(icp, "_fetch", fake)
+    assert icp.query_icp("baidu.com")["licence"] == "京ICP证030173号-1"
+    assert calls == ["https://uapis.cn/api/v1/network/icp?domain=baidu.com"]
+    calls.clear()
+    assert icp.query_icp("example.com")["state"] == "miss"
+    assert any("tcp.lc" in url for url in calls)
+    assert icp.query_icp("not a domain") is None
+
+
+def test_icp_lookup_stores_a_result_and_pages_show_it(monkeypatch):
+    from datetime import timedelta
+
+    from app import db
+    from app.dns import icp
+
+    calls = []
+
+    def fake(domain, accounts=None):
+        calls.append(domain)
+        if domain == "filed.test":
+            return {"state": "filed", "licence": "京ICP备16020626号-8", "unit": "示例公司"}
+        if domain == "open.test":
+            return {"state": "miss", "licence": "", "unit": ""}
+        return None
+
+    monkeypatch.setattr(icp, "query_icp", fake)
+    client = TestClient(app)
+    found = client.get("/icp", params={"names": "filed.test,open.test,bad.test,filed.test"})
+    assert found.status_code == 200
+    items = found.json()["items"]
+    assert items["filed.test"]["licence"] == "京ICP备16020626号-8"
+    assert items["open.test"]["state"] == "miss"
+    assert items["bad.test"]["state"] == "error"
+    assert db.read_icp("filed.test")["state"] == "filed"
+    assert db.read_icp("bad.test") is None
+    calls.clear()
+    again = client.get("/icp", params={"names": "filed.test"})
+    assert again.json()["items"]["filed.test"]["licence"] == "京ICP备16020626号-8"
+    assert calls == []
+
+    db.write_icp("stale.test", True, "京ICP备16020626号-8", "")
+    old = (db.clock() - timedelta(days=8)).isoformat(timespec="seconds")
+    with db.connect() as conn:
+        conn.execute("UPDATE icp_status SET checked_at = ? WHERE domain = ?", (old, "stale.test"))
+    assert db.read_icp("stale.test") is None
+
+    site = next(item for item in db.list_zones() if item["domain"] == "example.com")
+    db.write_icp("example.com", True, "京ICP备16020626号-8", "示例公司")
+    guest = client.get(
+        "/zone",
+        params={"site_id": site["site_id"], "domain": "example.com", "stay": "1"},
+    )
+    assert "已备案" in guest.text
+    assert "京ICP备16020626号-8" in guest.text
+    db.write_icp("example.com", False, "", "")
+    missed = client.get(
+        "/zone",
+        params={"site_id": site["site_id"], "domain": "example.com", "stay": "1"},
+    )
+    assert "未备案" in missed.text
+    with db.connect() as conn:
+        conn.execute("DELETE FROM icp_status WHERE domain = ?", ("example.com",))
+    pending = client.get(
+        "/zone",
+        params={"site_id": site["site_id"], "domain": "example.com", "stay": "1"},
+    )
+    assert "正在查询" in pending.text
+    assert 'data-domain="example.com"' in pending.text
+    assert 'fetch("/icp?names="' in pending.text
+
+    logged = TestClient(app)
+    logged.post(
+        "/login",
+        data={"csrf": csrf_from(logged.get("/login")), "username": "ops", "password": "secret1"},
+        follow_redirects=False,
+    )
+    db.write_icp("example.com", True, "京ICP备16020626号-8", "示例公司")
+    domains = logged.get(f"/sites/{site['site_id']}/domains", params={"q": "example.com"})
+    assert "备案" in domains.text
+    assert "已备案" in domains.text
+    assert "京ICP备16020626号-8" in domains.text
+    assert f"&site_id={site['site_id']}" in pending.text
+
+
+def test_icp_uses_the_site_aliyun_key_after_free_lookups_fail(monkeypatch):
+    from app import db
+    from app.dns import icp
+    from app.dns.errors import DnsError
+
+    def fail(url):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(icp, "_fetch", fail)
+    real_accounts = icp.cdn_accounts
+    calls = []
+
+    def fake_rpc(key, secret, endpoint, version, action, extra, proxy, timeout=30.0):
+        calls.append((key, secret, endpoint, version, action, extra, proxy))
+        if key == "ak-a":
+            raise DnsError("没有权限", "Forbidden")
+        return {"Status": "DomainIsRegistration"}
+
+    monkeypatch.setattr(icp, "rpc", fake_rpc)
+    accounts = [
+        ({"access_key": "ak-a", "secret_key": "sk-a"}, "socks5://one.example:1080"),
+        ({"access_key": "ak-b", "secret_key": "sk-b"}, None),
+    ]
+    found = icp.query_icp("fallback.test", accounts)
+    assert found["state"] == "filed"
+    assert found["licence"] == ""
+    assert [item[0] for item in calls] == ["ak-a", "ak-b"]
+    assert calls[0][4] == "CheckCdnDomainICP"
+    assert calls[0][2] == "https://cdn.aliyuncs.com/"
+    assert calls[0][3] == "2018-05-10"
+    assert calls[0][5] == {"DomainName": "fallback.test"}
+    assert calls[0][6] == "socks5://one.example:1080"
+
+    calls.clear()
+
+    def miss_rpc(key, secret, endpoint, version, action, extra, proxy, timeout=30.0):
+        calls.append(key)
+        return {"Status": "DomainNotRegistration"}
+
+    monkeypatch.setattr(icp, "rpc", miss_rpc)
+    assert icp.query_icp("open-cdn.test", accounts)["state"] == "miss"
+    assert calls == ["ak-a"]
+
+    calls.clear()
+    assert icp.query_icp("none.test", []) is None
+    assert calls == []
+
+    def free_miss(url):
+        return 200, {"code": 200, "data": {"filed": False, "records": []}}
+
+    monkeypatch.setattr(icp, "_fetch", free_miss)
+    assert icp.query_icp("example.com", accounts)["state"] == "miss"
+    assert calls == []
+
+    seen = {}
+
+    def remember(site_id=None):
+        seen["site_id"] = site_id
+        return accounts[:1]
+
+    monkeypatch.setattr(icp, "cdn_accounts", remember)
+    monkeypatch.setattr(icp, "_fetch", fail)
+    monkeypatch.setattr(icp, "rpc", lambda *args, **kwargs: {"Status": "DomainIsRegistration"})
+    client = TestClient(app)
+    body = client.get("/icp", params={"names": "page-cdn.test", "site_id": 7}).json()
+    assert seen["site_id"] == 7
+    assert body["items"]["page-cdn.test"]["state"] == "filed"
+    assert db.read_icp("page-cdn.test")["licence"] == ""
+
+    sites = [
+        {"id": 1, "provider": "aliyun", "access_key": "ak-1", "secret_key": "sk-1", "proxy": "socks5://a"},
+        {"id": 2, "provider": "tencent", "access_key": "id", "secret_key": "key", "proxy": ""},
+        {"id": 3, "provider": "aliyun", "access_key": "ak-3", "secret_key": "sk-3", "proxy": ""},
+        {"id": 4, "provider": "aliyun", "access_key": "  ", "secret_key": "sk", "proxy": ""},
+    ]
+    monkeypatch.setattr(db, "list_sites", lambda: sites)
+    monkeypatch.setattr("app.dns.service.proxy_for", lambda site: site.get("proxy") or None)
+    monkeypatch.setattr(icp, "cdn_accounts", real_accounts)
+    own = icp.cdn_accounts(1)
+    assert [item[0]["access_key"] for item in own] == ["ak-1"]
+    assert own[0][1] == "socks5://a"
+    assert icp.cdn_accounts(2) == []
+    assert [item[0]["access_key"] for item in icp.cdn_accounts()] == ["ak-1", "ak-3"]
 

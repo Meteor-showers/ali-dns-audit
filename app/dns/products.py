@@ -390,7 +390,9 @@ def _list_suffix(key: str, secret: str, proxy: str | None, zone: str, spec: tupl
     state = "error"
     complete = False
     seen = 0
-    for page in range(1, 4):
+    # 这几个产品的分页上限是 50，超过会返回 400。
+    page_size = 50
+    for page in range(1, 11):
         try:
             payload = _call(
                 key,
@@ -398,7 +400,7 @@ def _list_suffix(key: str, secret: str, proxy: str | None, zone: str, spec: tupl
                 endpoint,
                 version,
                 action,
-                {"DomainName": zone, "DomainSearchType": "suf_match", "PageSize": 500, "PageNumber": page},
+                {"DomainName": zone, "DomainSearchType": "suf_match", "PageSize": page_size, "PageNumber": page},
                 proxy,
             )
         except DnsError as exc:
@@ -413,7 +415,7 @@ def _list_suffix(key: str, secret: str, proxy: str | None, zone: str, spec: tupl
             if _in_zone(domain_name, zone):
                 names.add(domain_name)
         total = int(payload.get("TotalCount") or 0)
-        if not rows or (total and seen >= total) or (not total and len(rows) < 500):
+        if not rows or (total and seen >= total) or (not total and len(rows) < page_size):
             complete = True
             break
     return label, names, state, complete

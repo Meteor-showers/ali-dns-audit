@@ -512,6 +512,7 @@ tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover td { background: #f8fafc; }
 tr.hit td { background: #f3f7ff; }
 tr.note td { padding-top: 0; color: var(--bad); font-size: 13px; background: #fff; white-space: normal; }
+tr.note form, .alert form { display: inline-flex; margin-left: 8px; vertical-align: middle; }
 tr.note:hover td { background: #fff; }
 .name { font-weight: 650; }
 .sub { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; font-weight: 400; }
@@ -702,6 +703,7 @@ label.size-pick select {
 .panel form .btn + .btn,
 .panel form .btn + a.btn { margin-left: 8px; }
 .meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.icp-cell { white-space: nowrap; }
 .ns-line { margin: 10px 0 0; color: var(--muted); font-size: 13px; word-break: break-all; }
 
 .adder:not([open]) { display: none; }

@@ -114,6 +114,14 @@ CREATE TABLE IF NOT EXISTS usage_catalog (
     checked_at TEXT NOT NULL,
     PRIMARY KEY (account_id, zone, product)
 );
+
+CREATE TABLE IF NOT EXISTS icp_status (
+    domain TEXT PRIMARY KEY,
+    filed INTEGER NOT NULL,
+    licence TEXT NOT NULL DEFAULT '',
+    unit_name TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL
+);
 """
 
 _ready: set[str] = set()
@@ -798,6 +806,44 @@ def write_catalog(account_id: str, zone: str, product: str, names: set[str], com
                 checked_at = excluded.checked_at
             """,
             (account_id, zone, product, "\n".join(sorted(names)), 1 if complete else 0, now()),
+        )
+
+
+def read_icp(domain: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT filed, licence, unit_name, checked_at FROM icp_status WHERE domain = ?",
+            (domain,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        checked = datetime.fromisoformat(row["checked_at"])
+    except ValueError:
+        return None
+    limit = timedelta(days=7) if row["filed"] else timedelta(hours=24)
+    if clock() - checked > limit:
+        return None
+    return {
+        "state": "filed" if row["filed"] else "miss",
+        "licence": row["licence"] or "",
+        "unit": row["unit_name"] or "",
+    }
+
+
+def write_icp(domain: str, filed: bool, licence: str = "", unit: str = "") -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO icp_status(domain, filed, licence, unit_name, checked_at)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(domain) DO UPDATE SET
+                filed = excluded.filed,
+                licence = excluded.licence,
+                unit_name = excluded.unit_name,
+                checked_at = excluded.checked_at
+            """,
+            (domain, 1 if filed else 0, licence or "", (unit or "")[:80], now()),
         )
 
 

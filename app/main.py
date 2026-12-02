@@ -14,6 +14,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from app import auth, db, ldap_auth
 from app.log import configure_logging
 from app.dns.errors import DnsError
+from app.dns.icp import load_icp, peek_icp
 from app.dns.products import load_usages, preview_usages
 from app.dns.scheduler import scheduler
 from app.dns.service import (
@@ -260,7 +261,7 @@ def ns_view(zone: dict, updating: bool = False) -> dict:
 def guest_allowed(path: str, method: str) -> bool:
     if method == "POST":
         return path == "/login"
-    return path in {"/", "/search", "/login", "/zone", "/zone/live", "/zone/usage", "/sites/live"}
+    return path in {"/", "/search", "/login", "/zone", "/zone/live", "/zone/usage", "/icp", "/sites/live"}
 
 
 @app.middleware("http")
@@ -811,6 +812,7 @@ def site_domains(request: Request, site_id: int, q: str = "", loc: str = "", pag
         offsite_count=counts.get("解析在外站", 0),
         all_count=sum(counts.values()),
         jumps=jumps,
+        icp=peek_icp([zone["domain"] for zone in zones]),
         updating=updating,
         page_size=page_size,
         live_url=f"/sites/{site_id}/live",
@@ -845,6 +847,19 @@ def record_keyword(request: Request, domain: str, query: str, rq: str) -> tuple[
     if not keyword:
         keyword = implied
     return keyword, implied
+
+
+@app.get("/icp")
+def icp_lookup(names: str = "", site_id: int = 0):
+    wanted = []
+    for part in names.split(","):
+        name = part.strip()
+        if not name or name in wanted or len(name) > 253:
+            continue
+        wanted.append(name)
+        if len(wanted) >= 50:
+            break
+    return JSONResponse({"items": load_icp(wanted, site_id or None)})
 
 
 @app.get("/zone/usage")
@@ -909,6 +924,7 @@ def zone_page(request: Request, site_id: int, domain: str, q: str = "", rq: str 
         site=site,
         zone=zone,
         domain=domain,
+        icp=peek_icp([domain]),
         query=q,
         rq=rq,
         guest_scope=guest_scope,

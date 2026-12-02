@@ -1,0 +1,6 @@
+<span class="icp-cell{% if not icp_item %} muted{% endif %}" {% if not icp_item %}data-pending="1" data-domain="{{ icp_domain }}"{% endif %}{% if icp_item and icp_item.unit %} title="{{ icp_item.unit }}"{% endif %}>
+  {% if icp_item and icp_item.state == "filed" %}<span class="badge ok">已备案</span>{% if icp_item.licence %} <span class="num">{{ icp_item.licence }}</span>{% endif %}
+  {% elif icp_item and icp_item.state == "miss" %}<span class="badge muted">未备案</span>
+  {% elif not icp_item %}正在查询
+  {% else %}查询失败{% endif %}
+</span>

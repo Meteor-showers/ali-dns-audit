@@ -51,5 +51,7 @@ def configure_logging() -> None:
         logger.handlers.clear()
         logger.propagate = True
         logger.setLevel(logging.INFO)
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     _configured = True
     logging.getLogger("app").info("日志写入 %s", path)

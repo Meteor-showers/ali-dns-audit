@@ -33,7 +33,15 @@
           </td>
         </tr>
         {% if site.last_error %}
-        <tr class="note"><td colspan="6">{{ site.last_error }}</td></tr>
+        <tr class="note">
+          <td colspan="6">
+            <span>{{ site.last_error }}</span>
+            <form method="post" action="/sites/{{ site.id }}/sync">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="btn btn-sm" type="submit">重新检查</button>
+            </form>
+          </td>
+        </tr>
         {% endif %}
         {% endfor %}
       </tbody>

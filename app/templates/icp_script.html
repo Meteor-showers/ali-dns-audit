@@ -1,0 +1,46 @@
+<script>
+(function () {
+  var cells = document.querySelectorAll(".icp-cell[data-pending]");
+  if (!cells.length) return;
+  var names = [];
+  cells.forEach(function (cell) {
+    var name = cell.getAttribute("data-domain") || "";
+    if (name && names.indexOf(name) < 0) names.push(name);
+  });
+  function paint(cell, item) {
+    cell.removeAttribute("data-pending");
+    cell.classList.remove("muted");
+    cell.textContent = "";
+    if (!item || item.state === "error") {
+      cell.classList.add("muted");
+      cell.textContent = "查询失败";
+      return;
+    }
+    if (item.state === "miss") {
+      var miss = document.createElement("span");
+      miss.className = "badge muted";
+      miss.textContent = "未备案";
+      cell.appendChild(miss);
+      return;
+    }
+    var badge = document.createElement("span");
+    badge.className = "badge ok";
+    badge.textContent = "已备案";
+    cell.appendChild(badge);
+    if (item.licence) cell.appendChild(document.createTextNode(" " + item.licence));
+    if (item.unit) cell.title = item.unit;
+  }
+  fetch("/icp?names=" + encodeURIComponent(names.join(",")) + "&site_id={{ site.id }}")
+    .then(function (res) {
+      if (!res.ok) throw new Error("bad");
+      return res.json();
+    })
+    .then(function (data) {
+      var items = (data && data.items) || {};
+      cells.forEach(function (cell) { paint(cell, items[cell.getAttribute("data-domain")]); });
+    })
+    .catch(function () {
+      cells.forEach(function (cell) { paint(cell, null); });
+    });
+})();
+</script>
